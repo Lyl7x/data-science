@@ -1,0 +1,1161 @@
+
+# ============================================================
+# СРАВНЕНИЕ 12 МЕТОДОВ ПРОГНОЗИРОВАНИЯ
+#
+# 1. Random
+# 2. Mean
+# 3. Moving
+# 4. Brown
+# 5. Brown lin
+# 6. Holt
+# 7. Linear Trend
+# 8. Percentage Growth
+# 9. Linear Trend Multiplicative
+# 10. Linear Trend Additive
+# 11. Holt-Winters
+# 12. Theil-Wage
+#
+# MAPE - десятичная дробь
+# RMSE - дополнительная метрика
+# Сезонности: 4, 7, 12
+# Для каждого ряда выводятся все 12 методов
+# Три графика на каждый ряд
+# Графики отображаются в RStudio без сохранения
+# ============================================================
+
+
+# ------------------------------------------------------------
+# 1. МЕТРИКИ
+# ------------------------------------------------------------
+
+mape_value <- function(actual, predicted) {
+
+  ok <- is.finite(actual) &
+        is.finite(predicted) &
+        actual != 0
+
+  if (!any(ok)) return(NA_real_)
+
+  mean(abs(
+    (actual[ok] - predicted[ok]) / actual[ok]
+  ))
+}
+
+
+rmse_value <- function(actual, predicted) {
+
+  ok <- is.finite(actual) &
+        is.finite(predicted)
+
+  if (!any(ok)) return(NA_real_)
+
+  sqrt(mean(
+    (actual[ok] - predicted[ok])^2
+  ))
+}
+
+
+to_numeric <- function(x) {
+
+  x <- trimws(as.character(x))
+  x <- gsub(",", ".", x, fixed = TRUE)
+
+  suppressWarnings(as.numeric(x))
+}
+
+
+# ------------------------------------------------------------
+# 2. ПРОГНОЗЫ НЕСЕЗОННЫХ МЕТОДОВ
+# ------------------------------------------------------------
+
+forecast_random <- function(y) {
+
+  tail(y, 1)
+}
+
+
+forecast_mean <- function(y) {
+
+  mean(y)
+}
+
+
+forecast_moving <- function(y, m = 3) {
+
+  mean(tail(y, min(m, length(y))))
+}
+
+
+forecast_brown <- function(y, alpha) {
+
+  level <- y[1]
+
+  if (length(y) >= 2) {
+
+    for (i in 2:length(y)) {
+
+      level <- alpha * y[i] +
+               (1 - alpha) * level
+    }
+  }
+
+  level
+}
+
+
+forecast_brown_linear <- function(y, alpha) {
+
+  if (length(y) < 2) return(NA_real_)
+
+  level <- y[1]
+  level2 <- y[1]
+
+  for (i in 2:length(y)) {
+
+    level <- alpha * y[i] +
+             (1 - alpha) * level
+
+    level2 <- alpha * level +
+              (1 - alpha) * level2
+  }
+
+  a <- 2 * level - level2
+
+  b <- alpha / (1 - alpha) *
+       (level - level2)
+
+  a + b
+}
+
+
+forecast_holt <- function(y, alpha, beta) {
+
+  if (length(y) < 2) return(NA_real_)
+
+  level <- y[1]
+  trend <- y[2] - y[1]
+
+  for (i in 2:length(y)) {
+
+    old_level <- level
+
+    level <- alpha * y[i] +
+             (1 - alpha) * (level + trend)
+
+    trend <- beta * (level - old_level) +
+             (1 - beta) * trend
+  }
+
+  level + trend
+}
+
+
+forecast_linear_trend <- function(y) {
+
+  if (length(y) < 2) return(NA_real_)
+
+  time <- seq_along(y)
+
+  model <- lm(y ~ time)
+
+  as.numeric(
+    predict(
+      model,
+      newdata = data.frame(
+        time = length(y) + 1
+      )
+    )
+  )
+}
+
+
+forecast_percentage_growth <- function(y, alpha) {
+
+  if (length(y) < 2) return(NA_real_)
+
+  if (y[1] == 0) return(NA_real_)
+
+  growth <- y[2] / y[1] - 1
+
+  if (length(y) >= 3) {
+
+    for (i in 3:length(y)) {
+
+      if (y[i - 1] == 0) next
+
+      current_growth <- y[i] / y[i - 1] - 1
+
+      growth <- alpha * current_growth +
+                (1 - alpha) * growth
+    }
+  }
+
+  tail(y, 1) * (1 + growth)
+}
+
+
+# ------------------------------------------------------------
+# 3. ЛИНЕЙНЫЙ ТРЕНД С СЕЗОННОСТЬЮ
+# ------------------------------------------------------------
+
+forecast_linear_seasonal <- function(y, period, type) {
+
+  n <- length(y)
+
+  if (n < 2 * period) return(NA_real_)
+
+  if (type == "multiplicative" && any(y <= 0)) {
+    return(NA_real_)
+  }
+
+  time <- seq_len(n)
+
+  model <- lm(y ~ time)
+
+  trend <- as.numeric(fitted(model))
+
+  seasonal <- numeric(period)
+
+  if (type == "additive") {
+
+    deviations <- y - trend
+
+    for (j in seq_len(period)) {
+
+      seasonal[j] <- mean(
+        deviations[seq(j, n, by = period)]
+      )
+    }
+
+    seasonal <- seasonal - mean(seasonal)
+
+  } else {
+
+    if (any(trend <= 0)) return(NA_real_)
+
+    ratios <- y / trend
+
+    for (j in seq_len(period)) {
+
+      seasonal[j] <- mean(
+        ratios[seq(j, n, by = period)]
+      )
+    }
+
+    seasonal <- seasonal / mean(seasonal)
+  }
+
+  future_time <- n + 1
+
+  future_trend <- as.numeric(
+    predict(
+      model,
+      newdata = data.frame(time = future_time)
+    )
+  )
+
+  season_index <- ((future_time - 1) %% period) + 1
+
+  if (type == "additive") {
+
+    future_trend + seasonal[season_index]
+
+  } else {
+
+    future_trend * seasonal[season_index]
+  }
+}
+
+
+# ------------------------------------------------------------
+# 4. HOLT-WINTERS
+# ------------------------------------------------------------
+
+forecast_holt_winters <- function(
+    y, period, alpha, beta, gamma, type) {
+
+  n <- length(y)
+
+  if (n < 2 * period) return(NA_real_)
+
+  if (type == "multiplicative" && any(y <= 0)) {
+    return(NA_real_)
+  }
+
+  level <- mean(y[1:period])
+
+  trend <- 0
+
+  if (type == "additive") {
+
+    seasonal <- y[1:period] - level
+
+  } else {
+
+    if (level <= 0) return(NA_real_)
+
+    seasonal <- y[1:period] / level
+  }
+
+  for (t in (period + 1):n) {
+
+    index <- ((t - 1) %% period) + 1
+
+    old_level <- level
+    old_trend <- trend
+    old_season <- seasonal[index]
+
+    if (type == "additive") {
+
+      level <- alpha * (y[t] - old_season) +
+               (1 - alpha) * (old_level + old_trend)
+
+      trend <- beta * (level - old_level) +
+               (1 - beta) * old_trend
+
+      seasonal[index] <- gamma * (y[t] - level) +
+                         (1 - gamma) * old_season
+
+    } else {
+
+      if (old_season == 0) return(NA_real_)
+
+      level <- alpha * (y[t] / old_season) +
+               (1 - alpha) * (old_level + old_trend)
+
+      trend <- beta * (level - old_level) +
+               (1 - beta) * old_trend
+
+      if (level <= 0) return(NA_real_)
+
+      seasonal[index] <- gamma * (y[t] / level) +
+                         (1 - gamma) * old_season
+    }
+  }
+
+  index <- (n %% period) + 1
+
+  if (type == "additive") {
+
+    level + trend + seasonal[index]
+
+  } else {
+
+    (level + trend) * seasonal[index]
+  }
+}
+
+
+# ------------------------------------------------------------
+# 5. THEIL-WAGE
+# ------------------------------------------------------------
+
+forecast_theil_wage <- function(
+    y, period, alpha1, alpha2, alpha3) {
+
+  n <- length(y)
+
+  if (n < 2 * period) return(NA_real_)
+
+  level <- mean(y[1:period])
+
+  trend <- 0
+
+  seasonal <- numeric(period)
+
+  for (j in seq_len(period)) {
+
+    seasonal[j] <- mean(
+      y[seq(j, n, by = period)]
+    ) - level
+  }
+
+  for (t in (period + 1):n) {
+
+    index <- ((t - 1) %% period) + 1
+
+    predicted <- level + trend + seasonal[index]
+
+    error <- y[t] - predicted
+
+    old_level <- level
+
+    level <- level + alpha1 * error
+
+    trend <- trend + alpha2 * error
+
+    seasonal[index] <- seasonal[index] +
+                       alpha3 * error
+  }
+
+  index <- (n %% period) + 1
+
+  level + trend + seasonal[index]
+}
+
+
+# ------------------------------------------------------------
+# 6. ОБЩАЯ ФУНКЦИЯ ПРОГНОЗИРОВАНИЯ
+# ------------------------------------------------------------
+
+forecast_one <- function(
+    method, y, parameters = numeric(0),
+    period = NA, type = "additive") {
+
+  p <- parameters
+
+  switch(
+
+    method,
+
+    "Random" =
+      forecast_random(y),
+
+    "Mean" =
+      forecast_mean(y),
+
+    "Moving" =
+      forecast_moving(y),
+
+    "Brown" =
+      forecast_brown(y, p[1]),
+
+    "Brown lin" =
+      forecast_brown_linear(y, p[1]),
+
+    "Holt" =
+      forecast_holt(y, p[1], p[2]),
+
+    "Linear Trend" =
+      forecast_linear_trend(y),
+
+    "Percentage Growth" =
+      forecast_percentage_growth(y, p[1]),
+
+    "Linear Trend Multiplicative" =
+      forecast_linear_seasonal(
+        y, period, "multiplicative"
+      ),
+
+    "Linear Trend Additive" =
+      forecast_linear_seasonal(
+        y, period, "additive"
+      ),
+
+    "Holt-Winters" =
+      forecast_holt_winters(
+        y, period, p[1], p[2], p[3], type
+      ),
+
+    "Theil-Wage" =
+      forecast_theil_wage(
+        y, period, p[1], p[2], p[3]
+      ),
+
+    NA_real_
+  )
+}
+
+
+# ------------------------------------------------------------
+# 7. НАСТРОЙКИ МЕТОДОВ
+# ------------------------------------------------------------
+
+methods <- c(
+  "Random",
+  "Mean",
+  "Moving",
+  "Brown",
+  "Brown lin",
+  "Holt",
+  "Linear Trend",
+  "Percentage Growth",
+  "Linear Trend Multiplicative",
+  "Linear Trend Additive",
+  "Holt-Winters",
+  "Theil-Wage"
+)
+
+
+parameter_names <- function(method) {
+
+  switch(
+
+    method,
+
+    "Random" = character(0),
+    "Mean" = character(0),
+    "Moving" = character(0),
+    "Linear Trend" = character(0),
+
+    "Linear Trend Additive" = character(0),
+
+    "Linear Trend Multiplicative" = character(0),
+
+    "Brown" = "alpha",
+
+    "Brown lin" = "alpha",
+
+    "Holt" = c("alpha", "beta"),
+
+    "Percentage Growth" = "alpha",
+
+    "Holt-Winters" = c("alpha", "beta", "gamma"),
+
+    "Theil-Wage" = c("alpha1", "alpha2", "alpha3")
+  )
+}
+
+
+# ------------------------------------------------------------
+# 8. WALK-FORWARD ПРОГНОЗЫ
+# ------------------------------------------------------------
+
+rolling_predictions <- function(
+    y, method, parameters = numeric(0),
+    period = NA, type = "additive") {
+
+  n <- length(y)
+
+  if (is.na(period)) {
+
+    min_train <- 2
+
+  } else {
+
+    min_train <- 2 * period
+  }
+
+  if (n <= min_train) {
+
+    return(list(
+      actual = numeric(0),
+      predicted = numeric(0),
+      indices = integer(0)
+    ))
+  }
+
+  actual <- numeric(0)
+  predicted <- numeric(0)
+  indices <- integer(0)
+
+  for (t in min_train:(n - 1)) {
+
+    history <- y[1:t]
+
+    value <- tryCatch(
+
+      forecast_one(
+        method,
+        history,
+        parameters,
+        period,
+        type
+      ),
+
+      error = function(e) NA_real_
+    )
+
+    if (length(value) == 1 && is.finite(value)) {
+
+      actual <- c(actual, y[t + 1])
+
+      predicted <- c(predicted, value)
+
+      indices <- c(indices, t + 1)
+    }
+  }
+
+  list(
+    actual = actual,
+    predicted = predicted,
+    indices = indices
+  )
+}
+
+
+# ------------------------------------------------------------
+# 9. ОПТИМИЗАЦИЯ ПАРАМЕТРОВ
+# ------------------------------------------------------------
+
+optimize_parameters <- function(
+    method, y, period = NA, type = "additive") {
+
+  names <- parameter_names(method)
+
+  if (length(names) == 0) {
+
+    return(list(
+      parameters = numeric(0),
+      mape = NA_real_
+    ))
+  }
+
+  objective <- function(par) {
+
+    result <- rolling_predictions(
+      y,
+      method,
+      par,
+      period,
+      type
+    )
+
+    value <- mape_value(
+      result$actual,
+      result$predicted
+    )
+
+    if (!is.finite(value)) return(1e10)
+
+    value
+  }
+
+  best <- NULL
+
+  for (start in c(0.2, 0.5, 0.8)) {
+
+    result <- tryCatch(
+
+      optim(
+        par = rep(start, length(names)),
+        fn = objective,
+        method = "L-BFGS-B",
+        lower = rep(0.001, length(names)),
+        upper = rep(0.999, length(names))
+      ),
+
+      error = function(e) NULL
+    )
+
+    if (is.null(result)) next
+
+    if (is.null(best) || result$value < best$mape) {
+
+      best <- list(
+        parameters = result$par,
+        mape = result$value
+      )
+    }
+  }
+
+  if (is.null(best)) {
+
+    return(list(
+      parameters = rep(NA_real_, length(names)),
+      mape = NA_real_
+    ))
+  }
+
+  best
+}
+
+
+# ------------------------------------------------------------
+# 10. ОЦЕНКА ОДНОГО МЕТОДА
+# ------------------------------------------------------------
+
+evaluate_method <- function(method, y) {
+
+  seasonal_methods <- c(
+    "Linear Trend Multiplicative",
+    "Linear Trend Additive",
+    "Holt-Winters",
+    "Theil-Wage"
+  )
+
+  if (method %in% seasonal_methods) {
+
+    periods <- c(4, 7, 12)
+
+  } else {
+
+    periods <- NA
+  }
+
+  types <- if (method == "Holt-Winters") {
+
+    c("additive", "multiplicative")
+
+  } else {
+
+    "additive"
+  }
+
+  best <- NULL
+  best_mape <- Inf
+
+  for (period in periods) {
+
+    for (type in types) {
+
+      # Минимум данных для сезонных методов.
+
+      if (!is.na(period) && length(y) <= 2 * period) {
+        next
+      }
+
+      if (type == "multiplicative" && any(y <= 0)) {
+        next
+      }
+
+      optimized <- tryCatch(
+
+        optimize_parameters(
+          method,
+          y,
+          period,
+          type
+        ),
+
+        error = function(e) NULL
+      )
+
+      if (is.null(optimized)) next
+
+      parameters <- optimized$parameters
+
+      # Исторические прогнозы.
+
+      rolling <- rolling_predictions(
+        y,
+        method,
+        parameters,
+        period,
+        type
+      )
+
+      current_mape <- mape_value(
+        rolling$actual,
+        rolling$predicted
+      )
+
+      current_rmse <- rmse_value(
+        rolling$actual,
+        rolling$predicted
+      )
+
+      # Прогноз следующего значения.
+
+      future <- tryCatch(
+
+        forecast_one(
+          method,
+          y,
+          parameters,
+          period,
+          type
+        ),
+
+        error = function(e) NA_real_
+      )
+
+      if (!is.finite(current_mape)) next
+
+      if (current_mape < best_mape) {
+
+        best_mape <- current_mape
+
+        best <- list(
+          method = method,
+          period = period,
+          type = type,
+          parameters = parameters,
+          mape = current_mape,
+          rmse = current_rmse,
+          future = future,
+          actual = rolling$actual,
+          predicted = rolling$predicted,
+          indices = rolling$indices
+        )
+      }
+    }
+  }
+
+  # Даже если метод не удалось рассчитать,
+  # возвращаем строку с NA.
+
+  if (is.null(best)) {
+
+    return(list(
+      method = method,
+      period = NA,
+      type = NA,
+      parameters = rep(
+        NA_real_,
+        length(parameter_names(method))
+      ),
+      mape = NA_real_,
+      rmse = NA_real_,
+      future = NA_real_,
+      actual = numeric(0),
+      predicted = numeric(0),
+      indices = integer(0),
+      status = "Не удалось рассчитать"
+    ))
+  }
+
+  best$status <- "OK"
+
+  best
+}
+
+
+# ------------------------------------------------------------
+# 11. ЗАГРУЗКА CSV
+# ------------------------------------------------------------
+
+file_path <- file.choose()
+
+data <- read.csv(
+  file_path,
+  header = TRUE,
+  check.names = FALSE,
+  stringsAsFactors = FALSE,
+  na.strings = c("", "NA"),
+  strip.white = TRUE
+)
+
+
+# Удаление первого столбца index, если он присутствует.
+
+if (tolower(names(data)[1]) %in%
+    c("index", "id", "номер", "time")) {
+
+  data <- data[-1]
+}
+
+
+# ------------------------------------------------------------
+# 12. ОБРАБОТКА ВСЕХ СТОЛБЦОВ
+# ------------------------------------------------------------
+
+all_results <- list()
+
+for (column in seq_along(data)) {
+
+  series_name <- names(data)[column]
+
+  cat("\n========================================\n")
+  cat("ВРЕМЕННОЙ РЯД:", series_name, "\n")
+  cat("========================================\n")
+
+  y <- to_numeric(data[[column]])
+
+  # Удаляем пустые значения в конце.
+
+  while (length(y) > 0 && is.na(tail(y, 1))) {
+    y <- head(y, -1)
+  }
+
+  # Проверяем ряд.
+
+  if (length(y) < 3 || any(!is.finite(y))) {
+
+    cat("Ряд пропущен: недостаточно данных или есть NA.\n")
+
+    next
+  }
+
+  # Результаты всех 12 методов.
+
+  series_results <- vector("list", length(methods))
+
+  names(series_results) <- methods
+
+  for (method in methods) {
+
+    cat("Расчёт:", method, "\n")
+
+    result <- tryCatch(
+
+      evaluate_method(method, y),
+
+      error = function(e) {
+
+        list(
+          method = method,
+          period = NA,
+          type = NA,
+          parameters = rep(
+            NA_real_,
+            length(parameter_names(method))
+          ),
+          mape = NA_real_,
+          rmse = NA_real_,
+          future = NA_real_,
+          actual = numeric(0),
+          predicted = numeric(0),
+          indices = integer(0),
+          status = paste(
+            "Ошибка:",
+            conditionMessage(e)
+          )
+        )
+      }
+    )
+
+    series_results[[method]] <- result
+  }
+
+
+  # ----------------------------------------------------------
+  # 13. ИТОГОВАЯ ТАБЛИЦА
+  # ----------------------------------------------------------
+
+  table_results <- data.frame(
+
+    Method = methods,
+
+    Period = sapply(
+      series_results,
+      function(x) {
+        if (is.na(x$period)) "-" else as.character(x$period)
+      }
+    ),
+
+    Type = sapply(
+      series_results,
+      function(x) {
+        if (is.na(x$type)) "-" else as.character(x$type)
+      }
+    ),
+
+    Parameters = sapply(
+      series_results,
+      function(x) {
+        if (length(x$parameters) == 0) {
+          "-"
+        } else {
+          paste(
+            round(x$parameters, 4),
+            collapse = "; "
+          )
+        }
+      }
+    ),
+
+    MAPE = sapply(
+      series_results,
+      function(x) x$mape
+    ),
+
+    RMSE = sapply(
+      series_results,
+      function(x) x$rmse
+    ),
+
+    Future = sapply(
+      series_results,
+      function(x) x$future
+    ),
+
+    Status = sapply(
+      series_results,
+      function(x) x$status
+    ),
+
+    stringsAsFactors = FALSE
+  )
+
+  # Сортировка по MAPE.
+  # Методы с NA остаются в таблице.
+
+  table_results <- table_results[
+    order(
+      is.na(table_results$MAPE),
+      table_results$MAPE
+    ),
+  ]
+
+  rownames(table_results) <- NULL
+
+  cat("\nИТОГОВАЯ ТАБЛИЦА:", series_name, "\n")
+
+  print(table_results)
+
+
+  # ----------------------------------------------------------
+  # 14. ОПРЕДЕЛЕНИЕ ЛУЧШЕГО МЕТОДА
+  # ----------------------------------------------------------
+
+  valid <- which(is.finite(table_results$MAPE))
+
+  best_result <- NULL
+
+  if (length(valid) > 0) {
+
+    best_method <- table_results$Method[valid[1]]
+
+    best_result <- series_results[[best_method]]
+
+    best_future <- best_result$future
+
+    best_mape <- best_result$mape
+
+    cat("\nЛучший метод:", best_method, "\n")
+    cat("MAPE:", best_mape, "\n")
+    cat("RMSE:", best_result$rmse, "\n")
+    cat("Будущий прогноз:", best_future, "\n")
+
+  } else {
+
+    cat("\nНе удалось определить лучший метод.\n")
+  }
+
+
+  # ----------------------------------------------------------
+  # 15. ГРАФИК 1. ИСХОДНЫЙ ВРЕМЕННОЙ РЯД
+  # ----------------------------------------------------------
+
+  plot(
+    seq_along(y),
+    y,
+    type = "l",
+    lwd = 2,
+    col = "black",
+    xlab = "Номер наблюдения",
+    ylab = "Значение",
+    main = paste("Исходный ряд:", series_name)
+  )
+
+
+  # ----------------------------------------------------------
+  # 16. ГРАФИК 2. ФАКТИЧЕСКИЕ И ПРОГНОЗНЫЕ ЗНАЧЕНИЯ
+  # ----------------------------------------------------------
+
+  if (!is.null(best_result) &&
+      length(best_result$indices) > 0) {
+
+    plot(
+      seq_along(y),
+      y,
+      type = "l",
+      lwd = 2,
+      col = "black",
+      xlab = "Номер наблюдения",
+      ylab = "Значение",
+      main = paste(
+        "Фактические значения и прогнозы:",
+        best_result$method
+      )
+    )
+
+    points(
+      best_result$indices,
+      best_result$predicted,
+      col = "red",
+      pch = 16,
+      cex = 0.7
+    )
+
+    lines(
+      best_result$indices,
+      best_result$predicted,
+      col = "red",
+      lty = 2,
+      lwd = 2
+    )
+
+    legend(
+      "topleft",
+      legend = c("Фактические значения", "Прогнозы"),
+      col = c("black", "red"),
+      lty = c(1, 2),
+      pch = c(NA, 16),
+      bty = "n"
+    )
+
+  } else {
+
+    plot.new()
+    title("Исторические прогнозы недоступны")
+  }
+
+
+  # ----------------------------------------------------------
+  # 17. ГРАФИК 3. ПРОГНОЗ СЛЕДУЮЩЕГО ЗНАЧЕНИЯ
+  # ----------------------------------------------------------
+
+  if (!is.null(best_result) &&
+      is.finite(best_result$future)) {
+
+    plot(
+      seq_along(y),
+      y,
+      type = "l",
+      lwd = 2,
+      col = "black",
+      xlim = c(1, length(y) + 1),
+      ylim = range(c(y, best_result$future), finite = TRUE),
+      xlab = "Номер наблюдения",
+      ylab = "Значение",
+      main = paste(
+        "Прогноз следующего периода:",
+        series_name
+      )
+    )
+
+    lines(
+      c(length(y), length(y) + 1),
+      c(tail(y, 1), best_result$future),
+      col = "blue",
+      lwd = 2,
+      lty = 2
+    )
+
+    points(
+      length(y) + 1,
+      best_result$future,
+      col = "blue",
+      pch = 19,
+      cex = 1.5
+    )
+
+    legend(
+      "topleft",
+      legend = c("Фактические значения", "Прогноз"),
+      col = c("black", "blue"),
+      lty = c(1, 2),
+      pch = c(NA, 19),
+      bty = "n"
+    )
+
+  } else {
+
+    plot.new()
+    title("Будущий прогноз недоступен")
+  }
+
+
+  # ----------------------------------------------------------
+  # 18. СОХРАНЕНИЕ РЕЗУЛЬТАТОВ В ПАМЯТИ
+  # ----------------------------------------------------------
+
+  all_results[[series_name]] <- list(
+    actual = y,
+    methods = series_results,
+    table = table_results,
+    best_method = if (is.null(best_result)) NA else best_result$method,
+    best_future = if (is.null(best_result)) NA else best_result$future
+  )
+
+  cat("\nДля ряда", series_name, "расчёт завершён.\n")
+  cat("В таблице присутствуют все 12 методов.\n")
+  cat("Построено три графика.\n")
+}
+
+
+# ------------------------------------------------------------
+# 19. ЗАВЕРШЕНИЕ
+# ------------------------------------------------------------
+
+cat("\n========================================\n")
+cat("ОБРАБОТКА ВСЕХ РЯДОВ ЗАВЕРШЕНА\n")
+cat("========================================\n")
+
+cat("Обработано рядов:", length(all_results), "\n")
+cat("Методов в каждой таблице:", length(methods), "\n")
+cat("Графики находятся в RStudio Plots.\n")
+cat("Сохранение графиков на диск не выполнялось.\n")
+
